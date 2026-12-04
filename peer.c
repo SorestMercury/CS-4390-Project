@@ -715,7 +715,11 @@ static int cmp_newest_first(const void *a, const void *b) {
 
 static int process_track(const char *path) {
     track_info t;
-    if (parse_track_file(path, &t) != 0) return -1;
+    if (parse_track_file(path, &t) != 0) {
+        fprintf(stderr, "[watcher] parse failed: %s\n", path);
+        return -1;
+    }
+    fprintf(stderr, "[watcher] parsed %s: size=%ld peers=%d\n", t.name, t.size, t.num_peers);
 
     qsort(t.peers, t.num_peers, sizeof(track_peer), cmp_newest_first);
 
@@ -725,21 +729,27 @@ static int process_track(const char *path) {
 
     for (int k = 0; k < t.num_peers; k++) {
         track_peer *p = &t.peers[k];
-        if (self_ip && strcmp(p->ip, self_ip) == 0 && p->port == server_port)
-            continue;                    // don't download from ourselves
+        if (self_ip && strcmp(p->ip, self_ip) == 0 && p->port == server_port) {
+            fprintf(stderr, "[watcher] skipping self entry %s:%d (my ip %s, port %d)\n",
+                    p->ip, p->port, self_ip, (int)server_port);
+            continue;
+        }
         if (fetch_missing(&t, p, got, &ngot) != 0)
             fprintf(stderr, "[watcher] %s:%d failed, trying next peer\n", p->ip, p->port);
     }
 
     long total = 0;
     for (int i = 0; i < ngot; i++) total += got[i].e - got[i].s;
-    if (total != t.size) return -1;      // some bytes no peer could supply
+    if (total != t.size) {
+        fprintf(stderr, "[watcher] only got %ld of %ld bytes\n", total, t.size);
+        return -1;
+    }
 
     char outpath[300];
     snprintf(outpath, sizeof(outpath), "media/%s", t.name);
     char *sum = calculate_md5(outpath);
-    if (strcmp(sum, t.md5) != 0) {
-        fprintf(stderr, "[watcher] md5 mismatch for %s\n", t.name);
+    if (sum == NULL || strcmp(sum, t.md5) != 0) {
+        fprintf(stderr, "[watcher] md5 check failed for %s\n", t.name);
         return -1;
     }
     return 0;
