@@ -13,7 +13,10 @@
 #include <sys/wait.h>
 #include <dirent.h>
 #include <signal.h>
+#include <stdbool.h>
 #include "definitions.h"
+
+//typedef struct { long s, e; } range;
 
 void xtract_fname(const char *msg, char* fname); //used with GET
 char *calculate_md5(const char *filename); //used with CREATETRACKER
@@ -26,6 +29,11 @@ static int fetch_segment(const char *ip, int port, const char *name,
 static void handle_peer(int connfd, const char *filename);
 static int write_all(int fd, const char *buf, size_t len);
 static int read_line(int fd, char *buf, size_t max);
+static int  listFilesOfType(const char *dir_path, const char *ext,
+                            char names[][256], int max);
+static int  download_range(const char *ip, int port, const char *name,
+                           long start, long end);
+static pid_t start_watcher(const char *dir);
 volatile sig_atomic_t sockid;
 volatile sig_atomic_t server_port;
 
@@ -61,6 +69,8 @@ void main(int argc,char *argv[]){
 		}
 	}
 	fclose(file);
+
+	pid_t watcher_pid = start_watcher("cache");
 
     char cmd[256];
 	char cmdTok[256]; //so that original command is not modified when tokenized, incase needed
@@ -177,7 +187,7 @@ void main(int argc,char *argv[]){
                         while (loop > 0) {
                             n = recv(sockid, (char *)&msg, sizeof(msg), 0);
                             msg[n] = '\0';
-                            printf("line %d: %s\n", loop, msg);
+                          	printf("line %d: %s\n", loop, msg);
                             char* end = strstr(msg, "REP GET END");
                             if (end) {
                               //IMPLEMENT MD5 CHECK HERE
@@ -265,6 +275,7 @@ void main(int argc,char *argv[]){
 		close(sockid);
 		//printf("Connection closed\n");
 	}
+	if (watcher_pid > 0) kill(watcher_pid, SIGTERM);
 	exit(0);
 }	     
 
@@ -582,4 +593,180 @@ static int read_line(int fd, char *buf, size_t max) {
 	}
 	buf[i] = '\0';
 	return (int)i;
+}
+
+// stores up to max matching filenames in names; returns how many were found
+static int listFilesOfType(const char *dir_path, const char *ext,
+                           char names[][256], int max) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) return 0;
+
+    int count = 0;
+    struct dirent *entry;
+    while (count < max && (entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+
+        const char *dot = strrchr(entry->d_name, '.');
+        if (dot && dot != entry->d_name && strcmp(dot, ext) == 0)
+            snprintf(names[count++], 256, "%s", entry->d_name);
+    }
+
+    closedir(dir);
+    return count;
+}
+
+static int download_range(const char *ip, int port, const char *name,
+                          long start, long end) {
+    char outpath[300];
+    snprintf(outpath, sizeof(outpath), "media/%s", name);
+
+    FILE *out = fopen(outpath, "r+b");
+    if (out == NULL) out = fopen(outpath, "w+b");
+    if (out == NULL) {
+        fprintf(stderr, "Error: cannot open %s\n", outpath);
+        return -1;                   // replaces `continue`
+    }
+
+    int rc = fetch_segment(ip, port, name, start, end, out);
+    fclose(out);
+    return rc;                       // 0 on success, -1 on failure
+}
+
+
+#define MAX_PEERS  64
+#define MAX_RANGES 256
+
+typedef struct {
+    char ip[16];
+    int  port;
+    long start, end;      // byte range [start, end) this peer has
+    long timestamp;
+} track_peer;
+
+typedef struct {
+    char name[256];
+    long size;
+    char md5[33];
+    track_peer peers[MAX_PEERS];
+    int  num_peers;
+} track_info;
+
+static int parse_track_file(const char *path, track_info *t) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+
+    memset(t, 0, sizeof(*t));
+    char line[512];
+    int have_name = 0, have_size = 0, have_md5 = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '\0') continue;
+
+        if (strncmp(line, "Filename:", 9) == 0) {
+            have_name = (sscanf(line + 9, " %255s", t->name) == 1);
+        } else if (strncmp(line, "Filesize:", 9) == 0) {
+            have_size = (sscanf(line + 9, " %ld", &t->size) == 1);
+        } else if (strncmp(line, "Md5:", 4) == 0) {
+            have_md5 = (sscanf(line + 4, " %32s", t->md5) == 1);
+        } else if (strncmp(line, "Description:", 12) == 0) {
+            // not needed for downloading
+        } else if (t->num_peers < MAX_PEERS) {
+            track_peer *p = &t->peers[t->num_peers];
+            if (sscanf(line, "%15[^:]:%d:%ld:%ld:%ld",
+                       p->ip, &p->port, &p->start, &p->end, &p->timestamp) == 5)
+                t->num_peers++;
+        }
+    }
+    fclose(f);
+
+    // incomplete (e.g. still being written) -> caller retries next pass
+    return (have_name && have_size && have_md5 && t->num_peers > 0) ? 0 : -1;
+}
+
+typedef struct { long s, e; } range;
+
+// download the part of peer p's range that isn't in got[] yet
+static int fetch_missing(const track_info *t, const track_peer *p,
+                         range *got, int *ngot) {
+    long cur = p->start;
+    while (cur < p->end) {
+        long next = p->end;              // end of the gap starting at cur
+        int covered = 0;
+        for (int i = 0; i < *ngot; i++) {
+            if (got[i].s <= cur && cur < got[i].e) { cur = got[i].e; covered = 1; break; }
+            if (got[i].s > cur && got[i].s < next) next = got[i].s;
+        }
+        if (covered) continue;
+
+        if (*ngot >= MAX_RANGES) return -1;
+        if (download_range(p->ip, p->port, t->name, cur, next) != 0) return -1;
+        got[(*ngot)++] = (range){cur, next};
+        cur = next;
+    }
+    return 0;
+}
+
+static int cmp_newest_first(const void *a, const void *b) {
+    const track_peer *x = a, *y = b;
+    return (y->timestamp > x->timestamp) - (y->timestamp < x->timestamp);
+}
+
+static int process_track(const char *path) {
+    track_info t;
+    if (parse_track_file(path, &t) != 0) return -1;
+
+    qsort(t.peers, t.num_peers, sizeof(track_peer), cmp_newest_first);
+
+    const char *self_ip = get_local_ip();
+    range got[MAX_RANGES];
+    int ngot = 0;
+
+    for (int k = 0; k < t.num_peers; k++) {
+        track_peer *p = &t.peers[k];
+        if (self_ip && strcmp(p->ip, self_ip) == 0 && p->port == server_port)
+            continue;                    // don't download from ourselves
+        if (fetch_missing(&t, p, got, &ngot) != 0)
+            fprintf(stderr, "[watcher] %s:%d failed, trying next peer\n", p->ip, p->port);
+    }
+
+    long total = 0;
+    for (int i = 0; i < ngot; i++) total += got[i].e - got[i].s;
+    if (total != t.size) return -1;      // some bytes no peer could supply
+
+    char outpath[300];
+    snprintf(outpath, sizeof(outpath), "media/%s", t.name);
+    char *sum = calculate_md5(outpath);
+    if (strcmp(sum, t.md5) != 0) {
+        fprintf(stderr, "[watcher] md5 mismatch for %s\n", t.name);
+        return -1;
+    }
+    return 0;
+}
+
+static pid_t start_watcher(const char *dir) {
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return -1; }
+    if (pid > 0) return pid;             // parent carries on to the command loop
+
+    // child
+    pid_t parent = getppid();
+    while (getppid() == parent) {        // exit if the main process dies
+        char names[32][256];
+        int n = listFilesOfType(dir, ".track", names, 32);
+
+        for (int k = 0; k < n; k++) {
+            char path[600], donepath[620];
+            snprintf(path, sizeof(path), "%s/%s", dir, names[k]);
+            if (process_track(path) == 0) {
+                snprintf(donepath, sizeof(donepath), "%s.done", path);
+                rename(path, donepath);  // no longer matches ".track"
+                printf("\n[watcher] finished %s\n", names[k]);
+                fflush(stdout);
+            }
+        }
+        sleep(2);
+    }
+    _exit(0);
 }
