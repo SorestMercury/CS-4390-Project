@@ -136,20 +136,21 @@ void main(int argc,char *argv[]){
 				printf("Error: CREATETRACKER command requires 1 argument.\n");
 				continue;
 			}
-			FILE *file = fopen(args[1], "r");
+			char filepath[300];
+			snprintf(filepath, sizeof(filepath), "media/%s", args[1]);
+
+			FILE *file = fopen(filepath, "r");
 			if (file == NULL) {
-				printf("Error: Could not open file %s\n", args[1]);
+				printf("Error: Could not open file %s\n", filepath);
 				continue;
 			}
+
 			fseek(file, 0, SEEK_END);
 			fileSize = ftell(file);
 			fclose(file);
-			
-			// Get the local IP address
-			strcpy(ip, get_local_ip());
 
-			// Get md5 hash of the file
-			strncpy(md5, calculate_md5(args[1]), sizeof(md5));
+			strcpy(ip, get_local_ip());
+			strncpy(md5, calculate_md5(filepath), sizeof(md5));
 			
 			char create_req[600]; // 256 + 256 + 33 + 10 + 16 + extra for command and spaces
 			//Format is: CREATETRACKER <filename> <filesize> <description> <md5> <ip> <port>
@@ -212,17 +213,20 @@ void main(int argc,char *argv[]){
 			}
 			
 			//opening file to get filesize
-			FILE *file = fopen(args[1], "r");
+			char filepath[300];
+			snprintf(filepath, sizeof(filepath), "media/%s", args[1]);
+
+			FILE *file = fopen(filepath, "r");
 			if (file == NULL) {
-				printf("Error: Could not open file %s\n", args[1]);
+				printf("Error: Could not open file %s\n", filepath);
 				continue;
 			}
 			fseek(file, 0, SEEK_END);
 			fileSize = ftell(file);
 			fclose(file);
 
-			//Format is: UPDATETRACKER <filename> <start_byte> <end_byte> <ip> <port>
 			strcpy(ip, get_local_ip());
+
 			sprintf(update_req, "updatetracker %s %d %ld %s %d\n", args[1], 0, fileSize, ip, server_port);
 			printf("Sending request: %s\n", update_req);
 			if((write(sockid,update_req,strlen(update_req))) < 0){//inform the server of the update request
@@ -352,7 +356,10 @@ static void handle_peer(int connfd, const char *filename) {
 		return;
 	}
 
-	FILE *fp = fopen(filename, "rb");
+	char path[300];
+	snprintf(path, sizeof(path), "media/%s", filename);
+	FILE *fp = fopen(path, "rb");
+	
 	if (fp == NULL) {
 		write_all(connfd, "ERROR cannot open file\n", 23);
 		return;
@@ -541,7 +548,10 @@ void updateTracker(const char *filename) {
 	int i;
 			
 	//opening file to get filesize
-	FILE *file = fopen(filename, "r");
+	char filepath[300];
+	snprintf(filepath, sizeof(filepath), "media/%s", filename);
+
+	FILE *file = fopen(filepath, "r");
 	if (file == NULL) {
 		printf("Error: Could not open file %s\n", filename);
 		return;
