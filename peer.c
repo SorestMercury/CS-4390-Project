@@ -55,7 +55,7 @@ void main(int argc,char *argv[]){
 	int tracker_port=5001;
 	int update_interval=900; // 15 minutes in seconds
 	char shared_folder[256] = "./torrents";
-	alarm(update_interval);
+	//alarm(update_interval);
 	//signal(SIGALRM, alarm_handler); //signal isnt working right now
 	
 
