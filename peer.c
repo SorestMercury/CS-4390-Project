@@ -15,21 +15,31 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <time.h>
 #include "definitions.h"
 
 typedef struct { long s, e; } range;
 #define MAX_PEERS  64
 #define MAX_RANGES 256
-#define CHUNK_SIZE  (256 * 1024)
-#define MAX_HOSTED  64
+#define SEGMENT_SIZE (256 * 1024)
+#define CHUNK_BYTES  1024           
+#define REQ_WINDOW   32             //chunk requests kept in flight
 
-static char g_tracker_ip[64] = "127.0.0.1"; //global values, later updated by config file
+static int  g_update_interval = 900;   //global values, later updated by config file
+static char g_tracker_ip[64] = "127.0.0.1"; 
 static int  g_tracker_port = 5001;
 
+static int read_full(int fd, char *buf, size_t len);
 static int  host_file_auto(const char *filename);
 static int open_listener_auto(int *port_out);
 static int spawn_host(int listenfd, const char *filename, int port);
 static int  parts_cover(const char *name, long start, long end);
+static int  port_read(const char *name);
+static void port_write(const char *name, int port);
+static void clear_port_files(void);
+static int  fetch_tracker_file(const char *trackname);
+
 void xtract_fname(const char *msg, char* fname); //used with GET
 char *calculate_md5(const char *filename); //used with CREATETRACKER
 char *get_local_ip(); //used with CREATETRACKER and UPDATETRACKER
@@ -84,6 +94,11 @@ void main(int argc,char *argv[]){
 
 	snprintf(g_tracker_ip, sizeof(g_tracker_ip), "%s", server_address); //update globals
 	g_tracker_port = tracker_port;
+
+	g_update_interval = update_interval;
+	mkdir("media", 0755);
+	mkdir("cache", 0755);
+	clear_port_files();                  //listeners from a previous run are gone
 
 	pid_t watcher_pid = start_watcher("cache");
 
@@ -167,16 +182,15 @@ void main(int argc,char *argv[]){
 			strcpy(ip, get_local_ip());
 			strncpy(md5, calculate_md5(filepath), sizeof(md5));
 			
-			// reserve the port first, so the tracker file advertises the real one
-			int host_port;
-			int listenfd = open_listener_auto(&host_port);
-			if (listenfd < 0) {
+			//reuse the port if this file is already hosted, else reserve a new one
+			int host_port = port_read(args[1]);
+			int listenfd = -1;
+			if (host_port < 0 && (listenfd = open_listener_auto(&host_port)) < 0) {
 				printf("Error: no free port to host %s\n", args[1]);
 				continue;
 			}
 
-			char create_req[600]; //256 + 256 + 33 + 10 + 16 + extra for command and spaces
-			//Format is: CREATETRACKER <filename> <filesize> <description> <md5> <ip> <port>
+			char create_req[600];
 			sprintf(create_req, "createtracker %s %ld %s %s %s %d\n",
 					args[1], fileSize, args[2], md5, ip, host_port);
 			printf("Sending request: %s\n", create_req);
@@ -191,45 +205,22 @@ void main(int argc,char *argv[]){
 			msg[n] = '\0';
 			printf("%s\n", msg);
 
-			if (strstr(msg, "succ") != NULL)
-				spawn_host(listenfd, args[1], host_port);  // tracker accepted it: start serving
-			else
-				close(listenfd);                            // e.g. tracker file already exists
+			if (strstr(msg, "succ") != NULL) {
+				if (listenfd >= 0) {              //not hosted yet, start now
+					spawn_host(listenfd, args[1], host_port);
+					port_write(args[1], host_port);
+				}
+			} else if (listenfd >= 0) {
+				close(listenfd);                   //tracker file already exists
+			}
 		}
 		
-		else if(strncmp(args[0], "GET", 3) == 0){ //get command
-			//IMPLEMENT GET FUNCTIONALITY HERE
-			printf("%s",cmd);
-			send(sockid, cmd, strlen(cmd), 0);
-			int n = recv(sockid, (char*)&msg, sizeof(msg), 0); //REP GET
-			send(sockid, "CONFIRM", 7, 0);
-			msg[n] = '\0';
-			printf("%s\n", msg);
-			char flocation[256];
-                        sprintf(flocation, "cache/%s", args[1]);
-	                FILE* fptr = fopen(flocation, "w");
-	                if (fptr == NULL) {
-                                printf("FILE FAILED TO OPEN\n");
-                                exit(0);
-                        }
-                        int loop = 1;
-                        while (loop > 0) {
-                            n = recv(sockid, (char *)&msg, sizeof(msg), 0);
-                            msg[n] = '\0';
-                          	printf("line %d: %s\n", loop, msg);
-                            char* end = strstr(msg, "REP GET END");
-                            if (end) {
-                              //IMPLEMENT MD5 CHECK HERE
-                              loop = 0;
-                              end[0] = '\0';
-                            }
-                            else {
-                              loop++;
-                            }
-                            fputs(msg, fptr);
-                            send(sockid, "CONFIRM", 7, 0);
-                        }
-                        fclose(fptr);
+		else if(strncmp(args[0], "GET", 3) == 0){
+			if (i < 2) { printf("Usage: GET <filename>.track\n"); continue; }
+			if (fetch_tracker_file(args[1]) == 0)
+				printf("Saved cache/%s\n", args[1]);
+			else
+				printf("GET failed\n");
 		}
 
 		else if(strcmp(args[0], "UPDATETRACKER") == 0){
@@ -392,52 +383,46 @@ static int host_file_auto(const char *filename) {
 }
 
 static void handle_peer(int connfd, const char *filename) {
-	char req[512], reqName[256];
-	long start, end;
-
-	if (read_line(connfd, req, sizeof(req)) <= 0) return;
-
-	if (sscanf(req, "SEND %255s %ld %ld", reqName, &start, &end) != 3) {
-		write_all(connfd, "ERROR bad request\n", 18);
-		return;
-	}
-	if (strcmp(reqName, filename) != 0) {
-		write_all(connfd, "ERROR unknown file\n", 19);
-		return;
-	}
-
 	char path[300];
 	snprintf(path, sizeof(path), "media/%s", filename);
 	FILE *fp = fopen(path, "rb");
-	
 	if (fp == NULL) {
-		write_all(connfd, "ERROR cannot open file\n", 23);
+		write_all(connfd, "ERROR cannot open file\n", strlen("ERROR cannot open file\n"));
 		return;
 	}
 
-	fseek(fp, 0, SEEK_END);
-	long fileSize = ftell(fp);
-	if (start < 0 || end > fileSize || start >= end) {
-		write_all(connfd, "ERROR bad range\n", 16);
-		fclose(fp);
-		return;
-	}
+	char req[512], reqName[256], buf[CHUNK_BYTES];
+	long start, end;
 
-	if (!parts_cover(filename, start, end)) {
-		write_all(connfd, "ERROR range not available\n", strlen("ERROR range not available\n"));
-		fclose(fp);
-		return;
-	}
+	while (read_line(connfd, req, sizeof(req)) > 0) {
+		if (sscanf(req, "SEND %255s %ld %ld", reqName, &start, &end) != 3) {
+			write_all(connfd, "ERROR bad request\n", strlen("ERROR bad request\n"));
+			break;
+		}
+		if (strcmp(reqName, filename) != 0) {
+			write_all(connfd, "ERROR unknown file\n", strlen("ERROR unknown file\n"));
+			break;
+		}
+		if (end - start > CHUNK_BYTES) {            //1024-byte limit
+			write_all(connfd, "<GET invalid>\n", strlen("<GET invalid>\n"));
+			break;
+		}
 
-	fseek(fp, start, SEEK_SET);
-	char buf[1024];
-	long remaining = end - start;
-	while (remaining > 0) {
-		size_t want = remaining < (long)sizeof(buf) ? remaining : sizeof(buf);
-		size_t got = fread(buf, 1, want, fp);
-		if (got == 0) break;
-		if (write_all(connfd, buf, got) < 0) break;
-		remaining -= got;
+		fseek(fp, 0, SEEK_END);
+		long fileSize = ftell(fp);
+		if (start < 0 || end > fileSize || start >= end) {
+			write_all(connfd, "ERROR bad range\n", strlen("ERROR bad range\n"));
+			break;
+		}
+		if (!parts_cover(filename, start, end)) {
+			write_all(connfd, "ERROR range not available\n", strlen("ERROR range not available\n"));
+			break;
+		}
+
+		fseek(fp, start, SEEK_SET);
+		size_t want = end - start;
+		if (fread(buf, 1, want, fp) != want) break;
+		if (write_all(connfd, buf, want) < 0) break;
 	}
 	fclose(fp);
 }
@@ -457,26 +442,37 @@ static int fetch_segment(const char *ip, int port, const char *name,
 		return -1;
 	}
 
-	char req[512];
-	snprintf(req, sizeof(req), "SEND %s %ld %ld\n", name, start, end);
-	if (write_all(fd, req, strlen(req)) < 0) { close(fd); return -1; }
-
 	fseek(out, start, SEEK_SET);
-	long remaining = end - start;
-	char buf[1024];
+	long next_req = start;               //next byte we haven't asked for
+	long next_rcv = start;               //next byte we're waiting for
+	char buf[CHUNK_BYTES];
 	int first = 1;
 
-	while (remaining > 0) {
-		size_t want = remaining < (long)sizeof(buf) ? remaining : sizeof(buf);
-		ssize_t n = read(fd, buf, want);
-		if (n <= 0) { close(fd); return -1; }          //peer closed early or error
-		if (first && n >= 5 && strncmp(buf, "ERROR", 5) == 0) {
+	while (next_rcv < end) {
+		//keep up to REQ_WINDOW chunk requests in flight
+		while (next_req < end && next_req - next_rcv < REQ_WINDOW * CHUNK_BYTES) {
+			long e = next_req + CHUNK_BYTES;
+			if (e > end) e = end;
+			char req[512];
+			snprintf(req, sizeof(req), "SEND %s %ld %ld\n", name, next_req, e);
+			if (write_all(fd, req, strlen(req)) < 0) { close(fd); return -1; }
+			next_req = e;
+		}
+
+		//receive the oldest outstanding chunk
+		long want = end - next_rcv;
+		if (want > CHUNK_BYTES) want = CHUNK_BYTES;
+		if (read_full(fd, buf, want) < 0) { close(fd); return -1; }
+
+		if (first && ((want >= 5  && strncmp(buf, "ERROR", 5) == 0) ||
+		              (want >= 13 && strncmp(buf, "<GET invalid>", 13) == 0))) {
 			close(fd);
-			return -1;                                  //host rejected the request
+			return -1;                   //host rejected the request
 		}
 		first = 0;
-		fwrite(buf, 1, n, out);
-		remaining -= n;
+
+		if (fwrite(buf, 1, want, out) != (size_t)want) { close(fd); return -1; }
+		next_rcv += want;
 	}
 
 	fflush(out);
@@ -631,6 +627,18 @@ void updateTracker(const char *filename) {
 
 	msg[n] = '\0'; //append null terminator to read message
     printf("%s\n", msg);
+}
+
+//read exactly len bytes; -1 if the peer closes early or errors
+static int read_full(int fd, char *buf, size_t len) {
+	size_t got = 0;
+	while (got < len) {
+		ssize_t n = read(fd, buf + got, len - got);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return -1;
+		got += n;
+	}
+	return 0;
 }
 
 //write() can send fewer bytes than asked, so loop until done
@@ -804,11 +812,54 @@ static void range_add(range *r, int *n, long s, long e) {
 	r[(*n)++] = (range){s, e};
 }
 
-//tell the tracker we hold [start,end) of name, reachable on our port
-static int send_update(const char *name, long start, long end, int port) {
+static int ends_with(const char *s, const char *suffix) {
+	size_t a = strlen(s), b = strlen(suffix);
+	return a >= b && strcmp(s + a - b, suffix) == 0;
+}
+
+// ---- which port each hosted file is on (shared by main and the watcher) ----
+static void port_path(const char *name, char *out, size_t n) {
+	snprintf(out, n, "media/%s.port", name);
+}
+
+static int port_read(const char *name) {
+	char path[300];
+	port_path(name, path, sizeof(path));
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	int port = -1;
+	if (fscanf(f, "%d", &port) != 1) port = -1;
+	fclose(f);
+	return port;
+}
+
+static void port_write(const char *name, int port) {
+	char path[300];
+	port_path(name, path, sizeof(path));
+	FILE *f = fopen(path, "w");
+	if (!f) return;
+	fprintf(f, "%d\n", port);
+	fclose(f);
+}
+
+static void clear_port_files(void) {
+	DIR *dir = opendir("media");
+	if (!dir) return;
+	struct dirent *e;
+	while ((e = readdir(dir)) != NULL) {
+		if (ends_with(e->d_name, ".port")) {
+			char path[300];
+			snprintf(path, sizeof(path), "media/%s", e->d_name);
+			remove(path);
+		}
+	}
+	closedir(dir);
+}
+
+// ---- talking to the tracker ----
+static int connect_tracker(void) {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd == -1) return -1;
-
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -818,34 +869,133 @@ static int send_update(const char *name, long start, long end, int port) {
 		close(fd);
 		return -1;
 	}
+	return fd;
+}
+
+// 0 = tracker accepted, -1 = tracker answered but refused/ignored, -2 = unreachable
+static int send_update(const char *name, long start, long end, int port) {
+	int fd = connect_tracker();
+	if (fd < 0) return -2;
 
 	const char *ip = get_local_ip();
 	char req[600];
 	snprintf(req, sizeof(req), "updatetracker %s %ld %ld %s %d\n",
 	         name, start, end, ip ? ip : "", port);
-	if (write_all(fd, req, strlen(req)) < 0) { close(fd); return -1; }
+	if (write_all(fd, req, strlen(req)) < 0) { close(fd); return -2; }
 
 	char reply[256];
 	int n = read(fd, reply, sizeof(reply) - 1);
 	close(fd);
-	if (n <= 0) return -1;
+	if (n <= 0) return -1;               // no reply, e.g. tracker file doesn't exist
 	reply[n] = '\0';
 	return strstr(reply, "succ") ? 0 : -1;
 }
 
-//one listener per file, started the first time we see that file
-static struct { char name[256]; int port; } hosted[MAX_HOSTED];
-static int nhosted = 0;
+//fetch cache/<trackname> from the tracker (same handshake your GET used)
+static int fetch_tracker_file(const char *trackname) {
+	int fd = connect_tracker();
+	if (fd < 0) return -1;
 
+	char cmd[300], msg[1024];
+	snprintf(cmd, sizeof(cmd), "GET %s", trackname);
+	send(fd, cmd, strlen(cmd), 0);
+	int n = recv(fd, msg, sizeof(msg) - 1, 0);          //REP GET BEGIN
+	if (n <= 0) { close(fd); return -1; }
+	send(fd, "CONFIRM", 7, 0);
+
+	char path[300], tmp[320];
+	snprintf(path, sizeof(path), "cache/%s", trackname);
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);          //watcher ignores .tmp files
+	FILE *f = fopen(tmp, "w");
+	if (!f) { close(fd); return -1; }
+
+	int done = 0;
+	while (!done) {
+		n = recv(fd, msg, sizeof(msg) - 1, 0);
+		if (n <= 0) break;
+		msg[n] = '\0';
+		char *end = strstr(msg, "REP GET END");
+		if (end) { *end = '\0'; done = 1; }
+		fputs(msg, f);
+		send(fd, "CONFIRM", 7, 0);
+	}
+	fclose(f);
+	close(fd);
+
+	if (!done) { remove(tmp); return -1; }
+	rename(tmp, path);                   //atomic: the watcher never sees a half-written file
+	return 0;
+}
+
+//hosting and periodic refresh
 static int get_host_port(const char *name) {
-	for (int i = 0; i < nhosted; i++)
-		if (strcmp(hosted[i].name, name) == 0) return hosted[i].port;
-	if (nhosted >= MAX_HOSTED) return -1;
-	int port = host_file_auto(name);
-	if (port < 0) return -1;
-	snprintf(hosted[nhosted].name, sizeof(hosted[nhosted].name), "%s", name);
-	hosted[nhosted++].port = port;
+	int port = port_read(name);
+	if (port > 0) return port;           //already hosted (by the watcher or main)
+	port = host_file_auto(name);
+	if (port > 0) port_write(name, port);
 	return port;
+}
+
+//announce what we hold of name; for incomplete files also fetch a fresh tracker file
+//returns 0 if the tracker accepted an update, -1 if it refused, -2 if unreachable
+static int announce_file(const char *name, int port) {
+	range held[MAX_RANGES];
+	int n = parts_load(name, held, MAX_RANGES);
+	int rc = -1;
+
+	if (n < 0) {                                    //complete file
+		char path[300];
+		struct stat st;
+		snprintf(path, sizeof(path), "media/%s", name);
+		if (stat(path, &st) == 0 && st.st_size > 0)
+			rc = send_update(name, 0, st.st_size, port);
+	} else {                                        //incomplete: announce what we hold
+		for (int i = 0; i < n; i++) {
+			int r = send_update(name, held[i].s, held[i].e, port);
+			if (r == -2) return -2;
+			if (r == 0) rc = 0;
+		}
+		if (rc != -2) {                             //ask for the latest peer list
+			char trackname[300];
+			snprintf(trackname, sizeof(trackname), "%s.track", name);
+			fetch_tracker_file(trackname);
+		}
+	}
+	return rc;
+}
+
+//every update interval, for each file in media/
+static void refresh_shared_files(void) {
+	DIR *dir = opendir("media");
+	if (!dir) return;
+
+	int tracker_up = 1;
+	struct dirent *e;
+	while (tracker_up && (e = readdir(dir)) != NULL) {
+		const char *name = e->d_name;
+		if (name[0] == '.' || ends_with(name, ".parts") ||
+		    ends_with(name, ".port") || ends_with(name, ".tmp"))
+			continue;
+
+		int port = port_read(name);
+		int listenfd = -1;
+		if (port < 0) {                             //not hosted yet: reserve a port first
+			listenfd = open_listener_auto(&port);
+			if (listenfd < 0) continue;
+		}
+
+		int rc = announce_file(name, port);
+		if (listenfd >= 0) {
+			if (rc == 0) {                          //tracker knows this file: start serving
+				spawn_host(listenfd, name, port);
+				port_write(name, port);
+			} else {
+				close(listenfd);                    //untracked file: don't host it
+			}
+		}
+		if (rc == -2) tracker_up = 0;               //tracker down: stop until next interval
+	}
+	closedir(dir);
 }
 
 //download the part of peer p's range that isn't in got[] yet
@@ -862,7 +1012,7 @@ static int fetch_missing(const track_info *t, const track_peer *p,
         if (covered) continue;
 
         while (cur < next) {
-            long piece_end = (next - cur > CHUNK_SIZE) ? cur + CHUNK_SIZE : next;
+            long piece_end = (next - cur > SEGMENT_SIZE) ? cur + SEGMENT_SIZE : next;
             if (*ngot >= MAX_RANGES) return -1;
             if (download_range(p->ip, p->port, t->name, cur, piece_end) != 0) return -1;
 
@@ -943,16 +1093,20 @@ static pid_t start_watcher(const char *dir) {
 
     // child
     pid_t parent = getppid();
+    time_t last_refresh = 0;             //0 = refresh on the first pass
     while (getppid() == parent) {        //exit if the main process dies
+        if (time(NULL) - last_refresh >= g_update_interval) {
+            refresh_shared_files();
+            last_refresh = time(NULL);
+        }
+
         char names[32][256];
         int n = listFilesOfType(dir, ".track", names, 32);
-
         for (int k = 0; k < n; k++) {
-            char path[600], donepath[620];
+            char path[600];
             snprintf(path, sizeof(path), "%s/%s", dir, names[k]);
             if (process_track(path) == 0) {
-                snprintf(donepath, sizeof(donepath), "%s.done", path);
-                rename(path, donepath);  //no longer matches ".track"
+                remove(path);            //delete the cached tracker file when done
                 printf("\n[watcher] finished %s\n", names[k]);
                 fflush(stdout);
             }
