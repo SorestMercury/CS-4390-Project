@@ -1,0 +1,1 @@
+gcc -Wall -o peer peer.c host.c port.c fetch.c util.c
