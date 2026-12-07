@@ -12,12 +12,9 @@ int main(int argc,char *argv[]){
 	server_port=5001;
 	int tracker_port=5001;
 	int update_interval=900; // 15 minutes in seconds
-	//alarm(update_interval);
-	//signal(SIGALRM, alarm_handler); //signal isnt working right now
-	
 
 	//Read server address and port from configuration file
-	FILE *file = fopen("clientThreadConfig.cfg", "r");
+	FILE *file = fopen("../clientThreadConfig.cfg", "r");
 	char buffer[256];
 	while (fgets(buffer, sizeof(buffer), file) != NULL){
 		char *linearg = strtok(buffer, " ");
@@ -30,7 +27,7 @@ int main(int argc,char *argv[]){
 		}
 	}
 	fclose(file);
-	file = fopen("serverThreadConfig.cfg", "r");
+	file = fopen("../serverThreadConfig.cfg", "r");
 	while (fgets(buffer, sizeof(buffer), file) != NULL){
 		char *linearg = strtok(buffer, " ");
 		if (strcmp(linearg, "LISTEN_PORT") == 0) {
@@ -38,7 +35,6 @@ int main(int argc,char *argv[]){
 		}
 	}
 	fclose(file);
-
 	snprintf(g_tracker_ip, sizeof(g_tracker_ip), "%s", server_address); //update globals
 	g_tracker_port = tracker_port;
 
@@ -52,7 +48,6 @@ int main(int argc,char *argv[]){
     char cmd[256];
 	char cmdTok[256]; //so that original command is not modified when tokenized, incase needed
 	char *args[10]; // Array to hold command arguments
-
 	while (strcmp(cmd, "EXIT") != 0){
 		struct sockaddr_in server_addr;
 		int sockid;
@@ -61,7 +56,7 @@ int main(int argc,char *argv[]){
 		if ((sockid = socket(AF_INET,SOCK_STREAM,0))==-1){//create socket
 			printf("socket cannot be created\n"); exit(0);
 		}
-												
+
 		server_addr.sin_family = AF_INET;//host byte order
 		server_addr.sin_port = htons(tracker_port);// convert to network byte order
 
@@ -257,35 +252,6 @@ void xtract_fname(const char *msg, char* fname) {
     }
     fname[i] = '\0';
     return;
-}
-
-void alarm_handler(int sig) {
-	//This function will be called when the alarm signal is received
-	printf("Alarm signal received. Performing automatic updates...\n");
-	char shared_folder[256] = "./shared";
-	FILE *file = fopen("serverThreadConfig.cfg", "r");
-	char buffer[256];
-	while (fgets(buffer, sizeof(buffer), file)) {
-		char *linearg = strtok(buffer, " ");
-		if (strcmp(linearg, "SHARED_FOLDER") == 0) {
-			strncpy(shared_folder, strtok(NULL, " \r\n"), sizeof(shared_folder));
-		}
-	}
-	fclose(file);
-	char filepath[256];
-	strcpy(filepath, shared_folder);
-	strcat(filepath, "/shared.txt");
-	file = fopen(filepath, "r");
-	if (file == NULL) {
-		printf("Error: Could not open shared.txt in %s\n", shared_folder);
-		return;
-	}
-	while (fgets(buffer, sizeof(buffer), file)) {
-		buffer[strcspn(buffer, "\n")] = 0; //Remove newline character
-		updateTracker(buffer);
-	}
-	fclose(file);
-
 }
 
 void updateTracker(const char *filename) {
