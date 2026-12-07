@@ -7,12 +7,11 @@ int  g_tracker_port = 5001;
 volatile sig_atomic_t sockid;
 volatile sig_atomic_t server_port;
 
-void main(int argc,char *argv[]){
+int main(int argc,char *argv[]){
    	char *server_address = "127.0.0.1";
 	server_port=5001;
 	int tracker_port=5001;
 	int update_interval=900; // 15 minutes in seconds
-	char shared_folder[256] = "./torrents";
 	//alarm(update_interval);
 	//signal(SIGALRM, alarm_handler); //signal isnt working right now
 	
@@ -108,7 +107,7 @@ void main(int argc,char *argv[]){
 		}
 		
 		else if(strcmp(args[0], "CREATETRACKER") == 0){
-			char fileName[256], description[256], md5[33], ip[16];
+			char md5[33], ip[16];
 			long fileSize;
 			if (i < 2) {
 				printf("Error: CREATETRACKER command requires 1 argument.\n");
@@ -292,7 +291,6 @@ void alarm_handler(int sig) {
 void updateTracker(const char *filename) {
 	char update_req[600], ip[16], msg[1024];
 	long fileSize;
-	int i;
 			
 	//opening file to get filesize
 	char filepath[300];

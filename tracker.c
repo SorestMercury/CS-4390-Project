@@ -14,7 +14,7 @@ int sockid, sock_child;
 int server_port=5001;
 socklen_t clilen;
 
-int peer_handler(int sock_child);
+void peer_handler(int sock_child);
 
 int main(){
 	pid_t pid;
@@ -92,7 +92,7 @@ void xtract_fname(const char *msg, char* fname);
 void handle_get_req(int sock_child, const char* fname);
 void handle_list_req(int sock_child);
 
-int peer_handler(int sock_child){ // function for file transfer. child process will call this function     
+void peer_handler(int sock_child){ // function for file transfer. child process will call this function     
     //start handiling client request	
 	int length;
 	char read_msg[MAXLINE];
