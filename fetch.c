@@ -1,9 +1,19 @@
 #include "peer.h"
+#include <pthread.h>
+#include <sys/time.h>
+
+#define PEER_TIMEOUT_SEC 5      //give up on a silent/dead peer after this long
+#define MAX_WORKERS      8      //segments downloading at the same time
 
 int fetch_segment(const char *ip, int port, const char *name,
                          long start, long end, FILE *out) {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd == -1) return -1;
+
+	//a dead or stalled peer must fail fast so its segment can go to another peer
+	struct timeval tv = { PEER_TIMEOUT_SEC, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -53,16 +63,18 @@ int fetch_segment(const char *ip, int port, const char *name,
 	return 0;
 }
 
+//download [start,end) of name from one peer into media/<name>
 static int download_range(const char *ip, int port, const char *name,
                           long start, long end) {
     char outpath[300];
     snprintf(outpath, sizeof(outpath), "media/%s", name);
 
+    //"r+b" never truncates, so several threads can write different ranges of the
+    //same file at once. process_track creates the file before any thread starts.
     FILE *out = fopen(outpath, "r+b");
-    if (out == NULL) out = fopen(outpath, "w+b");
     if (out == NULL) {
         fprintf(stderr, "Error: cannot open %s\n", outpath);
-        return -1;                  
+        return -1;
     }
 
     int rc = fetch_segment(ip, port, name, start, end, out);
@@ -154,32 +166,175 @@ int fetch_tracker_file(const char *trackname) {
 	return 0;
 }
 
-//download the part of peer p's range that isn't in got[] yet
-static int fetch_missing(const track_info *t, const track_peer *p,
-                         range *got, int *ngot, int host_port) {
-    long cur = p->start;
-    while (cur < p->end) {
-        long next = p->end;
-        int covered = 0;
-        for (int i = 0; i < *ngot; i++) {
-            if (got[i].s <= cur && cur < got[i].e) { cur = got[i].e; covered = 1; break; }
-            if (got[i].s > cur && got[i].s < next) next = got[i].s;
-        }
-        if (covered) continue;
+//multithreaded download. Uses threads instead of fork() so that got/pieces can be shared among all downloader threads
 
-        while (cur < next) {
-            long piece_end = (next - cur > SEGMENT_SIZE) ? cur + SEGMENT_SIZE : next;
-            if (*ngot >= MAX_RANGES) return -1;
-            if (download_range(p->ip, p->port, t->name, cur, piece_end) != 0) return -1;
+enum { PIECE_PENDING, PIECE_INFLIGHT, PIECE_DONE };
 
-            range_add(got, ngot, cur, piece_end);
-            parts_save(t->name, got, *ngot);          //listener can serve it now
-            if (host_port > 0 && send_update(t->name, cur, piece_end, host_port) != 0)
-                fprintf(stderr, "[watcher] tracker update failed for %s\n", t->name);
-            cur = piece_end;
-        }
+typedef struct { long s, e; int state; } dl_piece;
+typedef struct { char ip[16]; int port; int busy; int dead; } dl_peer;
+
+typedef struct {
+    const track_info *t;
+    int host_port;                 //our own listener, for updatetracker (<=0: none)
+    range *got; int *ngot;         //byte ranges we hold (also saved in the .parts file)
+    dl_peer peers[MAX_PEERS];      //distinct peers, newest timestamp first
+    int npeers;
+    dl_piece *pieces; int npieces; //segments still to fetch, in file order
+    int inflight;                  //threads currently running
+    pthread_mutex_t m;             //protects everything above
+    pthread_cond_t cv;             //signalled whenever a thread finishes
+} dl_ctx;
+
+typedef struct { dl_ctx *c; int piece, peer; } dl_job;
+
+static pthread_mutex_t tracker_lock = PTHREAD_MUTEX_INITIALIZER;  //one tracker update at a time
+
+//does this peer (any of its tracker entries) have all of [s,e)?
+static int peer_covers(const dl_ctx *c, const dl_peer *p, long s, long e) {
+    for (int i = 0; i < c->t->num_peers; i++) {
+        const track_peer *tp = &c->t->peers[i];
+        if (tp->port == p->port && strcmp(tp->ip, p->ip) == 0 &&
+            tp->start <= s && e <= tp->end)
+            return 1;
     }
     return 0;
+}
+
+//cut the bytes we don't have into segments of at most SEGMENT_SIZE. Segments also
+//break at every range boundary in the tracker file, so each one is either fully
+//inside or fully outside what a given peer has.
+static int build_pieces(dl_ctx *c, const range *got, int ngot) {
+    const track_info *t = c->t;
+    int cap = 64, n = 0;
+    dl_piece *pcs = malloc(cap * sizeof(*pcs));
+    if (!pcs) return -1;
+
+    long cur = 0;
+    while (cur < t->size) {
+        int covered = 0;
+        for (int i = 0; i < ngot; i++)
+            if (got[i].s <= cur && cur < got[i].e) { cur = got[i].e; covered = 1; break; }
+        if (covered) continue;
+
+        long lim = t->size;
+        if (lim - cur > SEGMENT_SIZE) lim = cur + SEGMENT_SIZE;
+        for (int i = 0; i < ngot; i++)
+            if (got[i].s > cur && got[i].s < lim) lim = got[i].s;
+        for (int i = 0; i < t->num_peers; i++) {
+            if (t->peers[i].start > cur && t->peers[i].start < lim) lim = t->peers[i].start;
+            if (t->peers[i].end   > cur && t->peers[i].end   < lim) lim = t->peers[i].end;
+        }
+
+        if (n == cap) {
+            cap *= 2;
+            dl_piece *bigger = realloc(pcs, cap * sizeof(*pcs));
+            if (!bigger) { free(pcs); return -1; }
+            pcs = bigger;
+        }
+        pcs[n].s = cur; pcs[n].e = lim; pcs[n].state = PIECE_PENDING;
+        n++;
+        cur = lim;
+    }
+    c->pieces = pcs;
+    c->npieces = n;
+    return 0;
+}
+
+//one thread = one segment from one peer
+static void *download_worker(void *arg) {
+    dl_job *j = arg;
+    dl_ctx *c = j->c;
+    dl_piece *pc = &c->pieces[j->piece];
+    dl_peer *pr = &c->peers[j->peer];
+    long s = pc->s, e = pc->e;               //never change once the pieces are built
+
+    printf("[watcher] downloading %ld to %ld bytes of %s from %s %d\n",
+           s, e, c->t->name, pr->ip, pr->port);
+    fflush(stdout);
+
+    int rc = download_range(pr->ip, pr->port, c->t->name, s, e);
+
+    //only after the whole segment arrived: update the record file ...
+    pthread_mutex_lock(&c->m);
+    if (rc == 0) {
+        pc->state = PIECE_DONE;
+        range_add(c->got, c->ngot, s, e);
+        parts_save(c->t->name, c->got, *c->ngot);     //listener can serve it now
+    } else {
+        pc->state = PIECE_PENDING;                    //another peer will pick it up
+        pr->dead = 1;                                 //don't try this peer again this pass
+    }
+    pthread_mutex_unlock(&c->m);
+
+    //... then tell the tracker
+    if (rc == 0) {
+        if (c->host_port > 0) {
+            pthread_mutex_lock(&tracker_lock);
+            int u = send_update(c->t->name, s, e, c->host_port);
+            pthread_mutex_unlock(&tracker_lock);
+            if (u != 0)
+                fprintf(stderr, "[watcher] tracker update failed for %s\n", c->t->name);
+        }
+    } else {
+        fprintf(stderr, "[watcher] segment %ld-%ld from %s:%d failed, will retry from another peer\n",
+                s, e, pr->ip, pr->port);
+    }
+
+    pthread_mutex_lock(&c->m);
+    pr->busy = 0;
+    c->inflight--;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->m);
+    free(j);
+    return NULL;
+}
+
+//hand out segments until all are done or no live peer can supply what is left
+static void run_downloads(dl_ctx *c) {
+    int first = 0;                           //every segment before this one is done
+    pthread_mutex_lock(&c->m);
+    for (;;) {
+        while (first < c->npieces && c->pieces[first].state == PIECE_DONE) first++;
+
+        int can_start = (c->inflight < MAX_WORKERS &&
+                         *c->ngot + c->inflight < MAX_RANGES);
+        int pi = -1, pk = -1;
+
+        //lowest pending segment that a live, idle peer can serve; peers[] is newest first
+        for (int i = first; i < c->npieces && pi < 0 && can_start; i++) {
+            if (c->pieces[i].state != PIECE_PENDING) continue;
+            for (int k = 0; k < c->npeers; k++) {
+                dl_peer *p = &c->peers[k];
+                if (p->dead || p->busy) continue;
+                if (peer_covers(c, p, c->pieces[i].s, c->pieces[i].e)) { pi = i; pk = k; break; }
+            }
+        }
+
+        if (pi < 0) {
+            if (c->inflight == 0) break;     //nothing running and nothing assignable: finished or stuck
+            pthread_cond_wait(&c->cv, &c->m);//a thread finishing may free a peer or return a segment
+            continue;
+        }
+
+        dl_job *j = malloc(sizeof(*j));
+        if (!j) break;
+        j->c = c; j->piece = pi; j->peer = pk;
+        c->pieces[pi].state = PIECE_INFLIGHT;
+        c->peers[pk].busy = 1;
+        c->inflight++;
+
+        pthread_t th;
+        if (pthread_create(&th, NULL, download_worker, j) != 0) {
+            c->pieces[pi].state = PIECE_PENDING;
+            c->peers[pk].busy = 0;
+            c->peers[pk].dead = 1;           //avoid retrying forever
+            c->inflight--;
+            free(j);
+            continue;
+        }
+        pthread_detach(th);
+    }
+    pthread_mutex_unlock(&c->m);
 }
 
 static int cmp_newest_first(const void *a, const void *b) {
@@ -207,17 +362,49 @@ static int process_track(const char *path) {
     if (host_port < 0)
         fprintf(stderr, "[watcher] cannot host %s, downloading only\n", t.name);
 
+    //create the output file once, before any thread starts (threads only open it "r+b")
+    char outpath[300];
+    snprintf(outpath, sizeof(outpath), "media/%s", t.name);
+    FILE *touch = fopen(outpath, "ab");
+    if (touch) fclose(touch);
+
+    dl_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.t = &t;
+    ctx.host_port = host_port;
+    ctx.got = got;
+    ctx.ngot = &ngot;
+    pthread_mutex_init(&ctx.m, NULL);
+    pthread_cond_init(&ctx.cv, NULL);
+
+    //distinct peers (a peer can have several range lines), newest first, minus ourselves
     const char *self_ip = get_local_ip();
-    for (int k = 0; k < t.num_peers; k++) {
+    for (int k = 0; k < t.num_peers && ctx.npeers < MAX_PEERS; k++) {
         track_peer *p = &t.peers[k];
         if (self_ip && strcmp(p->ip, self_ip) == 0 &&
             (p->port == host_port || p->port == server_port)) {
             fprintf(stderr, "[watcher] skipping self entry %s:%d\n", p->ip, p->port);
             continue;
         }
-        if (fetch_missing(&t, p, got, &ngot, host_port) != 0)
-            fprintf(stderr, "[watcher] %s:%d failed, trying next peer\n", p->ip, p->port);
+        int dup = 0;
+        for (int i = 0; i < ctx.npeers; i++)
+            if (ctx.peers[i].port == p->port && strcmp(ctx.peers[i].ip, p->ip) == 0) { dup = 1; break; }
+        if (dup) continue;
+        snprintf(ctx.peers[ctx.npeers].ip, sizeof(ctx.peers[0].ip), "%s", p->ip);
+        ctx.peers[ctx.npeers].port = p->port;
+        ctx.npeers++;
     }
+
+    if (build_pieces(&ctx, got, ngot) != 0) {
+        fprintf(stderr, "[watcher] out of memory\n");
+        pthread_mutex_destroy(&ctx.m);
+        pthread_cond_destroy(&ctx.cv);
+        return -1;
+    }
+    run_downloads(&ctx);                 //returns when every worker thread has finished
+    free(ctx.pieces);
+    pthread_mutex_destroy(&ctx.m);
+    pthread_cond_destroy(&ctx.cv);
 
     long total = 0;
     for (int i = 0; i < ngot; i++) total += got[i].e - got[i].s;
@@ -226,8 +413,6 @@ static int process_track(const char *path) {
         return -1;                       //sidecar stays, next pass resumes
     }
 
-    char outpath[300];
-    snprintf(outpath, sizeof(outpath), "media/%s", t.name);
     char *sum = calculate_md5(outpath);
     if (sum == NULL || strcmp(sum, t.md5) != 0) {
         fprintf(stderr, "[watcher] md5 check failed for %s\n", t.name);
@@ -248,6 +433,7 @@ pid_t start_watcher(const char *dir) {
     if (pid > 0) return pid;             //parent carries on to the command loop
 
     // child
+    signal(SIGPIPE, SIG_IGN);            //a peer dying mid-write must not kill the watcher
     pid_t parent = getppid();
     time_t last_refresh = 0;             //0 = refresh on the first pass
     while (getppid() == parent) {        //exit if the main process dies
@@ -263,7 +449,7 @@ pid_t start_watcher(const char *dir) {
             snprintf(path, sizeof(path), "%s/%s", dir, names[k]);
             if (process_track(path) == 0) {
                 remove(path);            //delete the cached tracker file when done
-                printf("\n[watcher] finished %s\n", names[k]);
+                printf("\n[watcher] File %s download complete\n", names[k]);
                 fflush(stdout);
             }
         }
