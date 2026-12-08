@@ -15,6 +15,7 @@ int server_port=5001;
 socklen_t clilen;
 
 void peer_handler(int sock_child);
+void cull_stale_peers();
 
 int main(){
 	pid_t pid;
@@ -51,6 +52,7 @@ int main(){
    clilen = sizeof(client_addr);                                    
    
    while(1) { //accept  connection from every requester client
+	   time_t last_cull_time = time(NULL);
 	   if ((sock_child = accept(sockid ,(struct sockaddr *) &client_addr,&clilen))==-1){ /* accept connection and create a socket descriptor for actual work */
 		   printf("Tracker Cannot accept...\n"); exit(0); 
 	   }
@@ -61,9 +63,19 @@ int main(){
 		   close (sock_child);// printf("\n 1. closed");
 		   exit(0);         // kill the process. child process all done with work
         }
-	   close(sock_child);  // parent all done with client, only child will communicate with that client from now
-	   
-     }  //accept loop ends            
+	   	close(sock_child);  // parent all done with client, only child will communicate with that client from now
+
+	   	if ((pid=fork())==0){//New child will cull stale peers
+		   	close(sockid);   //child does not need listener
+			time_t now = time(NULL);
+		   	if(now-last_cull_time >= 30){ //cull stale peers every 30 seconds
+				printf("Culling stale peers...\n");
+				cull_stale_peers();//child culls stale peers from tracker files.	
+				last_cull_time = now;	  
+			}
+			exit(0);         // kill the process. child process all done with work
+		}
+    }  //accept loop ends            
 } // main fun ends  
 
 typedef struct{
@@ -344,14 +356,14 @@ void handle_updatetracker_req(int sock_child, updateReq tokens){
 			perror("rename");
 			remove(tmpPath);
 			snprintf(msgPeer, 1024, "<updatetracker %s fail>", tokens.fileName);
-			printf("%s",msgPeer);
+			printf("%s\n",msgPeer);
 		} 
 		
 		else {
 			snprintf(msgPeer, 1024, "<updatetracker %s succ>", tokens.fileName);
 		}
 
-		printf("%s",msgPeer);
+		printf("%s\n",msgPeer);
 		write(sock_child,msgPeer,strlen(msgPeer));
 		close(sock_child);
 	}
@@ -475,4 +487,85 @@ void handle_list_req(int sock_child) {
     }
     // send information to peer
     write(sock_child, response, strlen(response));
+}
+
+void cull_stale_peers() {
+	DIR *dir;
+	struct dirent *entry;
+	char path[512];
+	char line[512];
+	char tempPath[519]; // 512 + 7 for ".XXXXXX"
+	int timeout_limit = 30; //seconds
+
+	dir = opendir("torrents");
+	if (dir == NULL) {
+		perror("Failed to open torrents directory");
+		return;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		int name_len = strlen(entry->d_name);
+		if (name_len < 6 || strcmp(entry->d_name + name_len - 6, ".track") != 0) {
+			continue; // Skip non-metadata files
+		}
+
+		snprintf(path, sizeof(path), "torrents/%s", entry->d_name);
+		FILE *file = fopen(path, "r");
+		if (file == NULL) {
+			continue; // Skip files that cannot be opened
+		}
+
+		snprintf(tempPath, sizeof(tempPath), "%s.XXXXXX", path);
+		int fd = mkstemp(tempPath);
+		if (fd < 0) {
+			perror("mkstemp failed");
+			fclose(file);
+			continue;
+		}
+
+		FILE *temp = fdopen(fd, "w");
+		if (!temp) {
+			perror("fdopen failed");
+			close(fd);
+			remove(tempPath);
+			fclose(file);
+			continue;
+		}
+
+		time_t now = time(NULL);
+		while (fgets(line, sizeof(line), file)) {
+			char ip[16];
+			int port;
+			long start, end, last_seen;
+
+			if (sscanf(line, "%15[^:]:%d:%ld:%ld:%ld", ip, &port, &start, &end, &last_seen) == 5) {
+				// Check if the peer is stale
+				if (now - last_seen <= timeout_limit) {
+					fprintf(temp, "%s:%d:%ld:%ld:%ld\n", ip, port, start, end, last_seen);
+				} else {
+					printf("Culling stale peer: %s:%d for file %s\n", ip, port, entry->d_name);
+				}
+
+				// If no peers left, delete file and break
+				if (ftell(temp) == 0) {
+					fclose(temp);
+					fclose(file);
+					remove(tempPath);
+					remove(path);
+					printf("No peers left for file %s. Tracker file deleted.\n", entry->d_name);
+					break;
+				}
+			}
+		}
+
+		fclose(temp);
+		fclose(file);
+
+		if (rename(tempPath, path) != 0) {
+			perror("Failed to update tracker file");
+			remove(tempPath);
+		}
+	}
+
+	closedir(dir);
 }
