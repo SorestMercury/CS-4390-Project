@@ -48,29 +48,30 @@ int main(int argc,char *argv[]){
     char cmd[256];
 	char cmdTok[256]; //so that original command is not modified when tokenized, incase needed
 	char *args[10]; // Array to hold command arguments
-	while (strcmp(cmd, "EXIT") != 0){
-		struct sockaddr_in server_addr;
-		int sockid;
-		char msg[1024];
+	struct sockaddr_in server_addr;
+	int sockid;
+	char msg[1024];
 			
-		if ((sockid = socket(AF_INET,SOCK_STREAM,0))==-1){//create socket
-			printf("socket cannot be created\n"); exit(0);
-		}
+	if ((sockid = socket(AF_INET,SOCK_STREAM,0))==-1){//create socket
+		printf("socket cannot be created\n"); exit(0);
+	}
 
-		server_addr.sin_family = AF_INET;//host byte order
-		server_addr.sin_port = htons(tracker_port);// convert to network byte order
+	server_addr.sin_family = AF_INET;//host byte order
+	server_addr.sin_port = htons(tracker_port);// convert to network byte order
 
-		if (inet_pton(AF_INET, server_address, &server_addr.sin_addr) != 1) {
-    		printf("Bad server address\n"); exit(0);
-		}
+	if (inet_pton(AF_INET, server_address, &server_addr.sin_addr) != 1) {
+		printf("Bad server address\n"); exit(0);
+	}
 
 		if (connect(sockid ,(struct sockaddr *) &server_addr,sizeof(struct sockaddr))==-1){//connect and error check
-			printf("Cannot connect to server\n");
-			printf("errno: %i\n", errno);
-			exit(0);
-		}
+		printf("Cannot connect to server\n");
+		printf("errno: %i\n", errno);
+		exit(0);
+	}
 
-		/* If connected successfully*/
+	/* If connected successfully*/
+	while (strcmp(cmd, "EXIT") != 0){
+		
 	
 		printf("Enter command: ");
 		fgets(cmd, sizeof(cmd), stdin);
@@ -236,10 +237,9 @@ int main(int argc,char *argv[]){
 		else if (strcmp(args[0], "HOST") == 0 && i >= 3) {
 			host_file(args[1], atoi(args[2]));
 		}
-
-		close(sockid);
-		//printf("Connection closed\n");
 	}
+	close(sockid);
+	printf("Connection closed\n");
 	if (watcher_pid > 0) kill(watcher_pid, SIGTERM);
 	exit(0);
 }	     

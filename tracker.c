@@ -111,7 +111,6 @@ void peer_handler(int sock_child){ // function for file transfer. child process 
 	else if((strstr(read_msg,"createtracker")!=NULL)||(strstr(read_msg,"Createtracker")!=NULL)||(strstr(read_msg,"CREATETRACKER")!=NULL)){// get command received
 		createReq tokens = tokenize_createmsg(read_msg);
 		handle_createtracker_req(sock_child, tokens);
-		
 	}
 	else if((strstr(read_msg,"updatetracker")!=NULL)||(strstr(read_msg,"Updatetracker")!=NULL)||(strstr(read_msg,"UPDATETRACKER")!=NULL)){// get command received
 		updateReq tokens = tokenize_updatemsg(read_msg);
