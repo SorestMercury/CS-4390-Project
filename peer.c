@@ -7,6 +7,20 @@ int  g_tracker_port = 5001;
 volatile sig_atomic_t sockid;
 volatile sig_atomic_t server_port;
 
+//one request to the tracker on its own connection; reply text goes in reply
+static int tracker_request(const char *req, char *reply, size_t n) {
+	int fd = connect_tracker();
+	if (fd < 0) { printf("Cannot connect to tracker\n"); return -1; }
+	if (write_all(fd, req, strlen(req)) < 0) {
+		printf("Send_request failure\n"); close(fd); return -1;
+	}
+	int got = read(fd, reply, n - 1);
+	close(fd);
+	if (got < 0) { printf("Read failure\n"); return -1; }
+	reply[got] = '\0';
+	return got;
+}
+
 int main(int argc,char *argv[]){
    	char *server_address = "127.0.0.1";
 	server_port=5001;
@@ -88,18 +102,8 @@ int main(int argc,char *argv[]){
 		args[i] = NULL; // Null-terminate the array
 
 		if(strcmp(cmd, "LIST") == 0){
-			const char* list_req="REQ LIST";
-			if((write(sockid,list_req,strlen(list_req))) < 0){//inform the server of the list request
-				printf("Send_request  failure\n"); exit(0);
-			}
-		
-			int n; //store length of read data
-        	if((n = read(sockid,(char *)&msg,sizeof(msg)))< 0){// read what server has said
-				printf("Read  failure\n"); exit(0); 
-			}
-
-			msg[n] = '\0'; //append null terminator to read message
-    		printf("%s\n", msg);
+			if (tracker_request("REQ LIST", msg, sizeof(msg)) >= 0)
+			printf("%s\n", msg);
 		}
 		
 		else if(strcmp(args[0], "CREATETRACKER") == 0){
@@ -137,9 +141,11 @@ int main(int argc,char *argv[]){
 			sprintf(create_req, "createtracker %s %ld %s %s %s %d\n",
 					args[1], fileSize, args[2], md5, ip, host_port);
 			printf("Sending request: %s\n", create_req);
-			if((write(sockid,create_req,strlen(create_req))) < 0){
-				printf("Send_request  failure\n"); exit(0);
+			if (tracker_request(create_req, msg, sizeof(msg)) < 0) {
+				if (listenfd >= 0) close(listenfd);
+				continue;
 			}
+			printf("%s\n", msg);
 
 			int n;
 			if((n = read(sockid,(char *)&msg,sizeof(msg)))< 0){
@@ -191,9 +197,8 @@ int main(int argc,char *argv[]){
 
 			sprintf(update_req, "updatetracker %s %d %ld %s %d\n", args[1], 0, fileSize, ip, server_port);
 			printf("Sending request: %s\n", update_req);
-			if((write(sockid,update_req,strlen(update_req))) < 0){//inform the server of the update request
-				printf("Send_request  failure\n"); exit(0);
-			}
+			if (tracker_request(update_req, msg, sizeof(msg)) < 0)
+				continue;
 
 			int n; //store length of read data
         	if((n = read(sockid,(char *)&msg,sizeof(msg)))< 0){// read what server has said
