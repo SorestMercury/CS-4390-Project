@@ -30,7 +30,7 @@ output:
 	gcc -Wall -o tracker tracker.c
 
 	echo "This is a test file for peers" > peer1/media/test.txt
-	echo "This is a test file for peers" > peer2/media/test.txt
+	echo "This is a second test file for peers" > peer2/media/test2.txt
 
 clean:
 	rm -rf peer1 peer2 peer3 peer4 peer5 peer6 peer7 peer8 peer9 peer10 peer11 peer12 peer13
