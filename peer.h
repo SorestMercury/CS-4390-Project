@@ -19,6 +19,8 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <sys/time.h>
+#include <pthread.h>
 #include "definitions.h"
 
 typedef struct { long s, e; } range;

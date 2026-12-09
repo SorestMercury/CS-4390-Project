@@ -1,6 +1,4 @@
 #include "peer.h"
-#include <pthread.h>
-#include <sys/time.h>
 
 #define PEER_TIMEOUT_SEC 5      //give up on a silent/dead peer after this long
 #define MAX_WORKERS      8      //segments downloading at the same time
@@ -39,6 +37,11 @@ int fetch_segment(const char *ip, int port, const char *name,
 			char req[512];
 			snprintf(req, sizeof(req), "SEND %s %ld %ld\n", name, next_req, e);
 			if (write_all(fd, req, strlen(req)) < 0) { close(fd); return -1; }
+
+            printf("downloading %ld to %ld bytes of %s from %s %d\n",
+                next_req, e, name, ip, port);
+            fflush(stdout);
+
 			next_req = e;
 		}
 
@@ -187,7 +190,7 @@ typedef struct {
 
 typedef struct { dl_ctx *c; int piece, peer; } dl_job;
 
-static pthread_mutex_t tracker_lock = PTHREAD_MUTEX_INITIALIZER;  //one tracker update at a time
+static pthread_mutex_t tracker_lock;
 
 //does this peer (any of its tracker entries) have all of [s,e)?
 static int peer_covers(const dl_ctx *c, const dl_peer *p, long s, long e) {
@@ -248,9 +251,9 @@ static void *download_worker(void *arg) {
     dl_peer *pr = &c->peers[j->peer];
     long s = pc->s, e = pc->e;               //never change once the pieces are built
 
-    printf("[watcher] downloading %ld to %ld bytes of %s from %s %d\n",
-           s, e, c->t->name, pr->ip, pr->port);
-    fflush(stdout);
+    // printf("downloading %ld to %ld bytes of %s from %s %d\n",
+    //        s, e, c->t->name, pr->ip, pr->port);
+    // fflush(stdout);
 
     int rc = download_range(pr->ip, pr->port, c->t->name, s, e);
 
@@ -273,10 +276,10 @@ static void *download_worker(void *arg) {
             int u = send_update(c->t->name, s, e, c->host_port);
             pthread_mutex_unlock(&tracker_lock);
             if (u != 0)
-                fprintf(stderr, "[watcher] tracker update failed for %s\n", c->t->name);
+                fprintf(stderr, "tracker update failed for %s\n", c->t->name);
         }
     } else {
-        fprintf(stderr, "[watcher] segment %ld-%ld from %s:%d failed, will retry from another peer\n",
+        fprintf(stderr, "segment %ld-%ld from %s:%d failed, will retry from another peer\n",
                 s, e, pr->ip, pr->port);
     }
 
@@ -345,10 +348,10 @@ static int cmp_newest_first(const void *a, const void *b) {
 static int process_track(const char *path) {
     track_info t;
     if (parse_track_file(path, &t) != 0) {
-        fprintf(stderr, "[watcher] parse failed: %s\n", path);
+        fprintf(stderr, "parse failed: %s\n", path);
         return -1;
     }
-    fprintf(stderr, "[watcher] parsed %s: size=%ld peers=%d\n", t.name, t.size, t.num_peers);
+    fprintf(stderr, "parsed %s: size=%ld peers=%d\n", t.name, t.size, t.num_peers);
 
     qsort(t.peers, t.num_peers, sizeof(track_peer), cmp_newest_first);
 
@@ -360,7 +363,7 @@ static int process_track(const char *path) {
     //start hosting (once per file) so each piece can be shared as soon as it arrives
     int host_port = get_host_port(t.name);
     if (host_port < 0)
-        fprintf(stderr, "[watcher] cannot host %s, downloading only\n", t.name);
+        fprintf(stderr, "cannot host %s, downloading only\n", t.name);
 
     //create the output file once, before any thread starts (threads only open it "r+b")
     char outpath[300];
@@ -383,7 +386,7 @@ static int process_track(const char *path) {
         track_peer *p = &t.peers[k];
         if (self_ip && host_port > 0 && p->port == host_port &&
             strcmp(p->ip, self_ip) == 0) {
-            fprintf(stderr, "[watcher] skipping self entry %s:%d\n", p->ip, p->port);
+            fprintf(stderr, "skipping self entry %s:%d\n", p->ip, p->port);
             continue;
         }
         int dup = 0;
@@ -396,7 +399,7 @@ static int process_track(const char *path) {
     }
 
     if (build_pieces(&ctx, got, ngot) != 0) {
-        fprintf(stderr, "[watcher] out of memory\n");
+        fprintf(stderr, "out of memory\n");
         pthread_mutex_destroy(&ctx.m);
         pthread_cond_destroy(&ctx.cv);
         return -1;
@@ -409,13 +412,13 @@ static int process_track(const char *path) {
     long total = 0;
     for (int i = 0; i < ngot; i++) total += got[i].e - got[i].s;
     if (total != t.size) {
-        fprintf(stderr, "[watcher] only got %ld of %ld bytes\n", total, t.size);
+        fprintf(stderr, "only got %ld of %ld bytes\n", total, t.size);
         return -1;                       //sidecar stays, next pass resumes
     }
 
     char *sum = calculate_md5(outpath);
     if (sum == NULL || strcmp(sum, t.md5) != 0) {
-        fprintf(stderr, "[watcher] md5 check failed for %s\n", t.name);
+        fprintf(stderr, "md5 check failed for %s\n", t.name);
         parts_save(t.name, got, 0);      //stop serving the bad data, start over
         return -1;
     }
@@ -449,7 +452,7 @@ pid_t start_watcher(const char *dir) {
             snprintf(path, sizeof(path), "%s/%s", dir, names[k]);
             if (process_track(path) == 0) {
                 remove(path);            //delete the cached tracker file when done
-                printf("\n[watcher] File %s download complete\n", names[k]);
+                printf("\nFile %s download complete\n", names[k]);
                 fflush(stdout);
             }
         }

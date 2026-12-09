@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <time.h>
 #include <sys/time.h>
+#include <pthread.h>
 
 const int MAXLINE=1024;
 int sockid, sock_child;
@@ -294,104 +295,100 @@ static int cmp_start(const void *a, const void *b) {
 			return (x > y) - (x < y); 
 		}
 
+static pthread_mutex_t track_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 void handle_updatetracker_req(int sock_child, updateReq tokens){
+    char fileName[sizeof(tokens.fileName) + 15];
+    snprintf(fileName, sizeof(fileName), "torrents/%s.track", tokens.fileName);
 
-	//append .track to file to check if it exists in true directory
-	char fileName[sizeof(tokens.fileName) + 15];
-	snprintf(fileName, sizeof(fileName), "torrents/%s.track", tokens.fileName);
+    char msgPeer[1024];
 
-	if(file_exists(fileName)){
-		//open file
-		FILE *file = fopen(fileName,"r");
+    if(!file_exists(fileName)){
+        snprintf(msgPeer, sizeof(msgPeer), "<updatetracker %s fail>", tokens.fileName);
+        write(sock_child, msgPeer, strlen(msgPeer));
+        close(sock_child);
+        return;
+    }
 
-		if (file == NULL) {
-			perror("Error opening or creating the file!");
-		}
+    pthread_mutex_lock(&track_mutex);
 
-		//maximum of 128 possible entries of same ip:port combo in tracker file
-		range ranges[128];
-		int rangen = 0;
+    FILE *file = fopen(fileName, "r");
+    if (!file) { perror("fopen"); goto fail; }
 
-		char line[1024];
-		char key[64];
+    char tmpPath[512];
+    snprintf(tmpPath, sizeof(tmpPath), "%s.XXXXXX", fileName);
+    int fd = mkstemp(tmpPath);
+    if (fd < 0) { perror("mkstemp"); fclose(file); goto fail; }
 
-		//create temp path/file to modify instead of modifying original tracker file
-		char tmpPath[512];
-		snprintf(tmpPath, sizeof(tmpPath), "%s.XXXXXX", fileName);
-		int fd = mkstemp(tmpPath);          
-		if (fd < 0) { perror("mkstemp"); }
+    FILE *temp = fdopen(fd, "w");
+    if (!temp) { perror("fdopen"); close(fd); remove(tmpPath); fclose(file); goto fail; }
 
-		FILE *temp = fdopen(fd, "w");        
-		if (!temp) { perror("fdopen"); close(fd); remove(tmpPath); }
+    //maximum of 128 possible entries of same ip:port combo in tracker file
+    range ranges[128];
+    int rangen = 0;
+    char line[1024];
+    char key[64];
 
-		//create unique ip:port combo to search for in line
-		snprintf(key, sizeof(key), "%s:%d:", tokens.ip, tokens.port);
-		size_t keylen = strlen(key);
+    snprintf(key, sizeof(key), "%s:%d:", tokens.ip, tokens.port);
+    size_t keylen = strlen(key);
 
-		while(fgets(line,sizeof(line),file)){
-			if(strncmp(line, key, strlen(key)) == 0){ //if line contains key
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, key, keylen) == 0) {
+            long start, end;
+            if (sscanf(line + keylen, "%ld:%ld", &start, &end) == 2 && rangen < 128) {
+                ranges[rangen].start = start;
+                ranges[rangen].end = end;
+                rangen++;
+            }
+        } else {
+            fputs(line, temp);
+        }
+    }
 
-				long start, end;
-				if (sscanf(line + keylen, "%ld:%ld", &start, &end) == 2 && rangen < 128) {
-					//load start and end of range into array of ranges, increment to next spot in array
-					ranges[rangen].start = start;
-					ranges[rangen].end = end;
-					rangen++;
-				}
-			}
+    if (rangen < 128) {
+        ranges[rangen].start = tokens.startByte;
+        ranges[rangen].end = tokens.endByte;
+        rangen++;
+    }
 
-			else //no key contained in line, write it back to temp file as is
-				fputs(line, temp);                 
-		}
+    qsort(ranges, rangen, sizeof(range), cmp_start);
 
-		if(rangen<128) { //add the range from the updatetracker command to the array of ranges
-			ranges[rangen].start = tokens.startByte; 
-			ranges[rangen].end = tokens.endByte;
-			rangen++;
-		}
+    long start = ranges[0].start;
+    long end = ranges[0].end;
+    time_t now = time(NULL);
 
-		qsort(ranges, rangen, sizeof(range), cmp_start); //sort the array of ranges by start time
+    for (int i = 1; i < rangen; i++) {
+        if (ranges[i].start <= end) {
+            if (ranges[i].end > end) end = ranges[i].end;
+        } else {
+            fprintf(temp, "%s%ld:%ld:%ld\n", key, start, end, now);
+            start = ranges[i].start;
+            end = ranges[i].end;
+        }
+    }
+    fprintf(temp, "%s%ld:%ld:%ld\n", key, start, end, now);
 
-		long start = ranges[0].start;
-		long end = ranges[0].end;
-		time_t now = time(NULL);
+    fclose(temp);
+    fclose(file);
 
-		for(int i = 1;i<rangen;i++){ //iterate through array, build merged contiguous ranges for ranges that overlap
+    if (rename(tmpPath, fileName) != 0) {
+        perror("rename");
+        remove(tmpPath);
+        goto fail;
+    }
 
-			if(ranges[i].start <= end){
-				if(ranges[i].end > end)
-					end = ranges[i].end;
-			}
+    pthread_mutex_unlock(&track_mutex);
+    snprintf(msgPeer, sizeof(msgPeer), "<updatetracker %s succ>", tokens.fileName);
+    goto reply;
 
-			else {
-				fprintf(temp, "%s%ld:%ld:%ld\n", key, start, end, now); //if this range doesnt overlap with the previous, write current merged range to file, start new merge
-				start = ranges[i].start;
-				end   = ranges[i].end;
-        	}
-		}
+fail:
+    pthread_mutex_unlock(&track_mutex);
+    snprintf(msgPeer, sizeof(msgPeer), "<updatetracker %s fail>", tokens.fileName);
 
-		fprintf(temp, "%s%ld:%ld:%ld\n", key, start, end, now); //write final merged range to file
-		fclose(temp);
-		fclose(file);
-		
-		char msgPeer[1024];
-
-		//replace current trackerfile with temp file, notify client of success/fail
-		if (rename(tmpPath, fileName) != 0) {
-			perror("rename");
-			remove(tmpPath);
-			snprintf(msgPeer, 1024, "<updatetracker %s fail>", tokens.fileName);
-			printf("%s\n",msgPeer);
-		} 
-		
-		else {
-			snprintf(msgPeer, 1024, "<updatetracker %s succ>", tokens.fileName);
-		}
-
-		printf("%s\n",msgPeer);
-		write(sock_child,msgPeer,strlen(msgPeer));
-		close(sock_child);
-	}
+reply:
+    printf("%s\n", msgPeer);
+    write(sock_child, msgPeer, strlen(msgPeer));
+    close(sock_child);
 }
 
 void xtract_fname(const char *msg, char* fname) {
