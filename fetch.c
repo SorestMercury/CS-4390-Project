@@ -40,6 +40,7 @@ int fetch_segment(const char *ip, int port, const char *name,
 
             printf("downloading %ld to %ld bytes of %s from %s %d\n",
                 next_req, e, name, ip, port);
+            printf("> ");//new prompt after each request for user
             fflush(stdout);
 
 			next_req = e;
@@ -453,6 +454,7 @@ pid_t start_watcher(const char *dir) {
             if (process_track(path) == 0) {
                 remove(path);            //delete the cached tracker file when done
                 printf("\nFile %s download complete\n", names[k]);
+                printf("> ");//new prompt for user
                 fflush(stdout);
             }
         }
