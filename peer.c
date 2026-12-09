@@ -59,7 +59,7 @@ int main(int argc,char *argv[]){
 
 	pid_t watcher_pid = start_watcher("cache");
 
-    char cmd[256];
+    char cmd[256] = ""; //initialize command buffer
 	char cmdTok[256]; //so that original command is not modified when tokenized, incase needed
 	char *args[10]; // Array to hold command arguments
 	struct sockaddr_in server_addr;
@@ -87,7 +87,8 @@ int main(int argc,char *argv[]){
 	while (strcmp(cmd, "EXIT") != 0){
 		
 	
-		printf("Enter command: ");
+		printf("> ");
+		fflush(stdout); //ensure prompt is displayed
 		fgets(cmd, sizeof(cmd), stdin);
 		if (cmd[0] == '\n') {
 			continue; // Skip empty commands
