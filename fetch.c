@@ -381,8 +381,8 @@ static int process_track(const char *path) {
     const char *self_ip = get_local_ip();
     for (int k = 0; k < t.num_peers && ctx.npeers < MAX_PEERS; k++) {
         track_peer *p = &t.peers[k];
-        if (self_ip && strcmp(p->ip, self_ip) == 0 &&
-            (p->port == host_port || p->port == server_port)) {
+        if (self_ip && host_port > 0 && p->port == host_port &&
+            strcmp(p->ip, self_ip) == 0) {
             fprintf(stderr, "[watcher] skipping self entry %s:%d\n", p->ip, p->port);
             continue;
         }

@@ -11,10 +11,12 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <time.h>
+#include <sys/time.h>
 
 const int MAXLINE=1024;
 int sockid, sock_child;
 int server_port=5001;
+int g_peer_timeout = 900; //seconds
 socklen_t clilen;
 
 void peer_handler(int sock_child);
@@ -23,18 +25,24 @@ void cull_peerless_files();
 
 int main(){
 	pid_t pid;
-   struct sockaddr_in server_addr, client_addr;  
-   if ((sockid = socket(AF_INET,SOCK_STREAM,0)) < 0){//create socket connection oriented
-	   printf("socket cannot be created \n"); exit(0); 
-   }
+	struct sockaddr_in server_addr, client_addr;  
+	if ((sockid = socket(AF_INET,SOCK_STREAM,0)) < 0){//create socket connection oriented
+		printf("socket cannot be created \n"); exit(0); 
+	}
 
-   // Read server port from configuration file
+	int opt = 1;
+	setsockopt(sockid, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));   // allow immediate restart
+
+   	// Read server port from configuration file
 	FILE *file = fopen("sconfig.cfg", "r");
 	char buffer[256];
 	while (fgets(buffer, sizeof(buffer), file) != NULL){
 		char *linearg = strtok(buffer, " ");
 		if(strcmp(linearg, "PORT") == 0) {
 			server_port = atoi(strdup(strtok(NULL, " \n")));
+		}
+		else if(strcmp(linearg, "PEER_TIMEOUT_SECONDS") == 0) {
+			g_peer_timeout = atoi(strtok(NULL, " \n"));
 		}
 	}
 	fclose(file);
@@ -50,9 +58,10 @@ int main(){
    }
   
    printf("Tracker SERVER READY TO LISTEN INCOMING REQUEST.... \n");
-   if (listen(sockid, 0) < 0){ //(parent) process listens at sockid and check error
+   if (listen(sockid, 128) < 0){ //(parent) process listens at sockid and check error
 	   printf(" Tracker  SERVER CANNOT LISTEN\n"); exit(0);
    }
+   signal(SIGCHLD, SIG_IGN); //reap finished handlers
    clilen = sizeof(client_addr);
    
    if ((pid=fork())==0){//New child will cull stale peers
@@ -121,8 +130,12 @@ void peer_handler(int sock_child){ // function for file transfer. child process 
 	int length;
 	char read_msg[MAXLINE];
 	char fname[64];
-	length=read(sock_child,read_msg,MAXLINE);			
-	read_msg[length]='\0';
+	struct timeval tv = {10, 0};             //drop connections that go silent
+	setsockopt(sock_child, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	length = read(sock_child, read_msg, MAXLINE - 1);
+	if (length <= 0) return;                 //error or empty connection
+	read_msg[length] = '\0';
+
 	if((!strcmp(read_msg, "REQ LIST"))||(!strcmp(read_msg, "REQ LIST\n"))||(!strcmp(read_msg, "req list"))||(!strcmp(read_msg, "<REQ LIST>"))||(!strcmp(read_msg, "<REQ LIST>\n"))){//list command received
 		handle_list_req(sock_child);
 		printf("list request handled.\n");
@@ -507,7 +520,7 @@ void cull_stale_peers() {
 	char path[512];
 	char line[512];
 	char tempPath[519]; // 512 + 7 for ".XXXXXX"
-	int timeout_limit = 20; //seconds
+	int timeout_limit = g_peer_timeout; //seconds
 
 	dir = opendir("torrents");
 	if (dir == NULL) {
