@@ -7,6 +7,9 @@
 #include <netinet/in.h>
 #include <errno.h>
 #include <sys/dir.h>
+#include <sys/prctl.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <time.h>
 
 const int MAXLINE=1024;
@@ -15,6 +18,8 @@ int server_port=5001;
 socklen_t clilen;
 
 void peer_handler(int sock_child);
+void cull_stale_peers();
+void cull_peerless_files();
 
 int main(){
 	pid_t pid;
@@ -48,8 +53,27 @@ int main(){
    if (listen(sockid, 0) < 0){ //(parent) process listens at sockid and check error
 	   printf(" Tracker  SERVER CANNOT LISTEN\n"); exit(0);
    }
-   clilen = sizeof(client_addr);                                    
+   clilen = sizeof(client_addr);
    
+   if ((pid=fork())==0){//New child will cull stale peers
+		close(sockid);   //child does not need listener
+		//kill child when parent dies, so that it does not become orphaned
+		if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) {
+			perror("prctl");
+			exit(1);
+		}
+		time_t last_cull_time = time(NULL);
+		time_t now = time(NULL);
+		while(1) {
+			now = time(NULL);
+			if(now-last_cull_time >= 3){ //cull stale peers every 3 seconds
+				last_cull_time = now;
+				cull_stale_peers();//child culls stale peers from tracker files.	
+				cull_peerless_files(); //child culls tracker files with no peers	  
+			}
+		}
+	}
+
    while(1) { //accept  connection from every requester client
 	   if ((sock_child = accept(sockid ,(struct sockaddr *) &client_addr,&clilen))==-1){ /* accept connection and create a socket descriptor for actual work */
 		   printf("Tracker Cannot accept...\n"); exit(0); 
@@ -61,9 +85,9 @@ int main(){
 		   close (sock_child);// printf("\n 1. closed");
 		   exit(0);         // kill the process. child process all done with work
         }
-	   close(sock_child);  // parent all done with client, only child will communicate with that client from now
-	   
-     }  //accept loop ends            
+	   	close(sock_child);  // parent all done with client, only child will communicate with that client from now
+
+    }  //accept loop ends            
 } // main fun ends  
 
 typedef struct{
@@ -344,14 +368,14 @@ void handle_updatetracker_req(int sock_child, updateReq tokens){
 			perror("rename");
 			remove(tmpPath);
 			snprintf(msgPeer, 1024, "<updatetracker %s fail>", tokens.fileName);
-			printf("%s",msgPeer);
+			printf("%s\n",msgPeer);
 		} 
 		
 		else {
 			snprintf(msgPeer, 1024, "<updatetracker %s succ>", tokens.fileName);
 		}
 
-		printf("%s",msgPeer);
+		printf("%s\n",msgPeer);
 		write(sock_child,msgPeer,strlen(msgPeer));
 		close(sock_child);
 	}
@@ -475,4 +499,122 @@ void handle_list_req(int sock_child) {
     }
     // send information to peer
     write(sock_child, response, strlen(response));
+}
+
+void cull_stale_peers() {
+	DIR *dir;
+	struct dirent *entry;
+	char path[512];
+	char line[512];
+	char tempPath[519]; // 512 + 7 for ".XXXXXX"
+	int timeout_limit = 20; //seconds
+
+	dir = opendir("torrents");
+	if (dir == NULL) {
+		perror("Failed to open torrents directory");
+		return;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		int name_len = strlen(entry->d_name);
+		if (name_len < 6 || strcmp(entry->d_name + name_len - 6, ".track") != 0) {
+			continue; // Skip non-metadata files
+		}
+
+		snprintf(path, sizeof(path), "torrents/%s", entry->d_name);
+		FILE *file = fopen(path, "r");
+		if (file == NULL) {
+			continue; // Skip files that cannot be opened
+		}
+
+		snprintf(tempPath, sizeof(tempPath), "%s.XXXXXX", path);
+		int fd = mkstemp(tempPath);
+		if (fd < 0) {
+			perror("mkstemp failed");
+			fclose(file);
+			continue;
+		}
+
+		FILE *temp = fdopen(fd, "w");
+		if (!temp) {
+			perror("fdopen failed");
+			close(fd);
+			remove(tempPath);
+			fclose(file);
+			continue;
+		}
+
+		time_t now = time(NULL);
+		while (fgets(line, sizeof(line), file)) {
+			char ip[16];
+			int port;
+			long start, end, last_seen;
+			// Keep first 4 lines (metadata) unchanged
+			if (strncmp(line, "Filename:", 9) == 0 || strncmp(line, "Filesize:", 9) == 0 || strncmp(line, "Description:", 12) == 0 || strncmp(line, "Md5:", 4) == 0) {
+				fputs(line, temp);
+				continue;
+			}
+
+			if (sscanf(line, "%15[^:]:%d:%ld:%ld:%ld", ip, &port, &start, &end, &last_seen) == 5) {
+				// Check if the peer is stale
+				if (now - last_seen <= timeout_limit) {
+					fprintf(temp, "%s:%d:%ld:%ld:%ld\n", ip, port, start, end, last_seen);
+				} else {
+					printf("Culling stale peer: %s:%d for file %s\n", ip, port, entry->d_name);
+				}
+			}
+		}
+		fclose(temp);
+		fclose(file);
+		if (rename(tempPath, path) != 0) {
+			perror("Failed to replace original tracker file");
+			remove(tempPath);
+		}
+	}
+
+	closedir(dir);
+}
+
+void cull_peerless_files() {
+	DIR *dir;
+	struct dirent *entry;
+	char path[512];
+	char line[512];
+	int peer_count;
+
+	dir = opendir("torrents");
+	if (dir == NULL) {
+		perror("Failed to open torrents directory");
+		return;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		int name_len = strlen(entry->d_name);
+		if (name_len < 6 || strcmp(entry->d_name + name_len - 6, ".track") != 0) {
+			continue; // Skip non-metadata files
+		}
+
+		snprintf(path, sizeof(path), "torrents/%s", entry->d_name);
+		FILE *file = fopen(path, "r");
+		if (file == NULL) {
+			continue; // Skip files that cannot be opened
+		}
+
+		peer_count = 0;
+		while (fgets(line, sizeof(line), file)) {
+			if (strncmp(line, "Filename:", 9) != 0 && strncmp(line, "Filesize:", 9) != 0 && strncmp(line, "Description:", 12) != 0 && strncmp(line, "Md5:", 4) != 0) {
+				peer_count++;
+			}
+		}
+		fclose(file);
+
+		if (peer_count == 0) {
+			printf("Removing tracker file with no peers: %s\n", entry->d_name);
+			if (remove(path) != 0) {
+				perror("Failed to remove tracker file");
+			}
+		}
+	}
+
+	closedir(dir);
 }
